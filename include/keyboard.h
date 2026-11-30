@@ -7,7 +7,8 @@
 extern char nomeJogadorAtual[11];
 
 void initKeypad(void *pvParameters);
-void lerNomeTecladoMatricial();
-char lerTecla();
+bool lerNomeTecladoMatricialComTimeout(unsigned long timeoutInatividadeMs);
+char lerTeclaNaoBloqueante();
+void prepararTecladoWakeup();
 
 #endif

@@ -9,12 +9,12 @@ void initAudio(void *pvParameters) {
     SerialDFPlayer.begin(9600, SERIAL_8N1, ESP32_RX_PIN, ESP32_TX_PIN);
 
     vTaskDelay(pdMS_TO_TICKS(500));
-
-    if (!myDFPlayer.begin(SerialDFPlayer,true,false)) {
+    
+    if (!myDFPlayer.begin(SerialDFPlayer, true, false)) {
         Serial.println("ERRO NO AUDIO!");
     }
     myDFPlayer.setTimeOut(500);
-    myDFPlayer.volume(30);
+    myDFPlayer.volume(5);
 
     myDFPlayer.playMp3Folder(1); 
     xEventGroupSetBits(xInitEventGroup, BIT_INIT_AUDIO);
@@ -38,6 +38,11 @@ void taskAudio(void *pvParameters) {
                     break;
                 case AUDIO_STOP:
                     myDFPlayer.stop();
+                    break;
+                case AUDIO_SLEEP:
+                    myDFPlayer.stop();
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                    myDFPlayer.sleep();
                     break;
             }
         }

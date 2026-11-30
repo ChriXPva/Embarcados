@@ -2,6 +2,8 @@
 #include "display_ui.h"
 #include "leaderboard.h"
 #include "audio.h"
+#include "driver/gpio.h"
+#include "esp_sleep.h"
 
 // Buffer global do nome do jogador atual
 char nomeJogadorAtual[11] = "JOGADOR";
@@ -48,16 +50,16 @@ const char* getCaracteresDaTecla(char tecla) {
     return NULL;
 }
 
-char lerTecla() {
-    char tecla = '\0';
-    while (tecla == '\0') {
-        tecla = keypad.getKey();
-        vTaskDelay(pdMS_TO_TICKS(20)); // Libera o processador para evitar o Watchdog Reset
+// Leitura não-bloqueante para permitir contagem de timeout de inatividade
+char lerTeclaNaoBloqueante() {
+    char tecla = keypad.getKey();
+    if (tecla != NO_KEY && tecla != '\0') {
+        if (tecla != '*' && tecla != '#') {
+            enviarComandoAudio(AUDIO_PLAY, 5);
+        }
+        return tecla;
     }
-    if(tecla != '*' && tecla != '#') {
-        enviarComandoAudio(AUDIO_PLAY, 5);
-    }
-    return tecla;
+    return '\0';
 }
 
 void initKeypad(void *pvParameters) {
@@ -70,7 +72,27 @@ void initKeypad(void *pvParameters) {
     vTaskDelete(NULL);
 }
 
-void lerNomeTecladoMatricial() {
+void prepararTecladoWakeup() {
+    // Coloca todas as linhas em nível lógico LOW
+    for (byte r = 0; r < LINHAS; r++) {
+        gpio_num_t pinoLinha = (gpio_num_t)pinosLinhas[r];
+        gpio_reset_pin(pinoLinha);
+        gpio_set_direction(pinoLinha, GPIO_MODE_OUTPUT);
+        gpio_set_level(pinoLinha, 0);
+    }
+
+    // Configura todas as colunas com pull-up ativo e wakeup por nível LOW
+    for (byte c = 0; c < COLUNAS; c++) {
+        gpio_num_t pinoColuna = (gpio_num_t)pinosColunas[c];
+        gpio_reset_pin(pinoColuna);
+        gpio_set_direction(pinoColuna, GPIO_MODE_INPUT);
+        gpio_pulldown_dis(pinoColuna);
+        gpio_pullup_en(pinoColuna);
+        gpio_wakeup_enable(pinoColuna, GPIO_INTR_LOW_LEVEL);
+    }
+}
+
+bool lerNomeTecladoMatricialComTimeout(unsigned long timeoutInatividadeMs) {
     char nomeTemp[11] = "";
     int posCursor = 0;
     
@@ -79,6 +101,7 @@ void lerNomeTecladoMatricial() {
     unsigned long ultimoTempoPressionado = 0;
     bool aguardandoTimeout = false;
 
+    unsigned long ultimaAtividadeMs = millis();
     char bufferLinha2[17] = "";
 
     // Exibe tela inicial de digitação com o cursor indicativo '_'
@@ -86,19 +109,29 @@ void lerNomeTecladoMatricial() {
     atualizarDisplay("DIGITE SEU NOME:", bufferLinha2);
 
     while (true) {
-        char tecla = lerTecla();
-
+        char tecla = lerTeclaNaoBloqueante();
         unsigned long agora = millis();
+
+        // Verifica se houve toque nos pads físicos também (reseta inatividade se houver)
+        if (filaToques != NULL && uxQueueMessagesWaiting(filaToques) > 0) {
+            EventoToque evDummy;
+            xQueueReceive(filaToques, &evDummy, 0);
+            ultimaAtividadeMs = agora;
+        }
+
+        // Verifica timeout de inatividade (5 segundos sem apertar nada)
+        if (tecla == '\0' && (agora - ultimaAtividadeMs) >= timeoutInatividadeMs) {
+            return false; // Sinaliza para entrar em ECONOMIA
+        }
 
         // 1. TIMEOUT DO MULTI-TAP (800ms sem pressionar a mesma tecla)
         if (aguardandoTimeout && (agora - ultimoTempoPressionado > 800)) {
             posCursor++;
-            if (posCursor > 10) posCursor = 10; // 10 indica que o buffer (0..9) está cheio
+            if (posCursor > 10) posCursor = 10;
             
             aguardandoTimeout = false;
             ultimaTecla = '\0';
             
-            // Se o limite de 10 caracteres não foi atingido, desenha o cursor "_"
             if (posCursor < 10) {
                 snprintf(bufferLinha2, sizeof(bufferLinha2), "%s_", nomeTemp);
             } else {
@@ -108,10 +141,11 @@ void lerNomeTecladoMatricial() {
         }
 
         // 2. PROCESSAMENTO DAS TECLAS
-        if (tecla != NO_KEY) {
+        if (tecla != '\0') {
+            ultimaAtividadeMs = agora;
             
             if (tecla == '#') { // CONFIRMAR E GRAVAR NOME
-                enviarComandoAudio(AUDIO_PLAY, 6); // TROCAR PARA SOM DE CONFIRMA DA URNA
+                enviarComandoAudio(AUDIO_PLAY, 6);
                 if (strlen(nomeTemp) == 0) {
                     strcpy(nomeJogadorAtual, "JOGADOR");
                 } else {
@@ -123,7 +157,7 @@ void lerNomeTecladoMatricial() {
                 break; // Encerra a leitura
             }
             else if (tecla == '*') { // BACKSPACE (APAGAR)
-                enviarComandoAudio(AUDIO_PLAY, 7); // TROCAR PARA SOM DE BACKSPACE
+                enviarComandoAudio(AUDIO_PLAY, 7);
                 if (aguardandoTimeout) {
                     aguardandoTimeout = false;
                     nomeTemp[posCursor] = '\0';
@@ -147,7 +181,6 @@ void lerNomeTecladoMatricial() {
                         if (aguardandoTimeout) {
                             posCursor++;
                         }
-                        // Ignora novas teclas numéricas se já atingiu 10 caracteres confirmados
                         if (posCursor >= 10) {
                             posCursor = 10;
                             aguardandoTimeout = false;
@@ -176,4 +209,5 @@ void lerNomeTecladoMatricial() {
 
     atualizarDisplay("NOME GRAVADO:", nomeJogadorAtual);
     vTaskDelay(pdMS_TO_TICKS(1500));
+    return true;
 }

@@ -1,6 +1,5 @@
 #include "config.h"
 #include "display_ui.h"
-#include "leds.h"
 #include "audio.h"
 #include "keyboard.h"
 #include "game_logic.h"

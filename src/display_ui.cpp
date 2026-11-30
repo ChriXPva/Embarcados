@@ -2,8 +2,10 @@
 #include "keyboard.h"
 
 static LiquidCrystal_I2C lcd(0x27, 16, 2); // Endereço I2C do display LCD 16x2
+static volatile bool displayDesligado = false;
 
 void initDisplay(void *pvParameters) {
+    displayDesligado = false;
     lcd.init();
     lcd.backlight();
     lcd.setCursor(0, 0);
@@ -11,13 +13,13 @@ void initDisplay(void *pvParameters) {
     lcd.clear();
     lcd.setCursor(0, 0);
 
-    for (int j = 0; j < 2; j++){
+    for (int j = 0; j < 2; j++) {
         for (int i = 0; i <= 15; i++) {
             lcd.print(".");
             vTaskDelay(pdMS_TO_TICKS(100));
         }
         lcd.clear();
-    lcd.setCursor(0, 1);
+        lcd.setCursor(0, 1);
     }
     xEventGroupSetBits(xInitEventGroup, BIT_INIT_DISPLAY);
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -25,7 +27,7 @@ void initDisplay(void *pvParameters) {
 }
 
 void atualizarDisplay(const char* linha1, const char* linha2) {
-    if (filaDisplay != NULL) {
+    if (filaDisplay != NULL && !displayDesligado) {
         ComandoDisplay cmdDisplay;
         memset(&cmdDisplay, 0, sizeof(ComandoDisplay));
         
@@ -36,17 +38,29 @@ void atualizarDisplay(const char* linha1, const char* linha2) {
     }
 }
 
+void desligarDisplay() {
+    displayDesligado = true;
+    if (filaDisplay != NULL) {
+        xQueueReset(filaDisplay);
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+    lcd.clear();
+    lcd.noBacklight();
+    lcd.noDisplay();
+}
+
 void TaskLCD_UI(void *pvParameters) {
     ComandoDisplay cmd;
 
     for (;;) {
-        // A tarefa fica suspensa aguardando ordens de atualização vindas da Task do Jogo
         if (xQueueReceive(filaDisplay, &cmd, portMAX_DELAY) == pdTRUE) {
-            lcd.clear();
-            lcd.setCursor(0, 0); 
-            lcd.print(cmd.textoLinha1);
-            lcd.setCursor(0, 1); 
-            lcd.print(cmd.textoLinha2);
+            if (!displayDesligado) {
+                lcd.clear();
+                lcd.setCursor(0, 0); 
+                lcd.print(cmd.textoLinha1);
+                lcd.setCursor(0, 1); 
+                lcd.print(cmd.textoLinha2);
+            }
         }
     }
 }
