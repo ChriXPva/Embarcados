@@ -34,13 +34,14 @@
 #define ALL_INIT_BITS (BIT_INIT_GAME | BIT_INIT_DISPLAY | BIT_INIT_KEYPAD | BIT_INIT_AUDIO)
 
 // Estados do Jogo
-enum EstadoJogo { INIT, MENU, LEADERBOARD, REGISTRAR_NOME, PREPARAR, JOGANDO, GAMEOVER, ECONOMIA };
+enum EstadoJogo { INIT, MENU, LEADERBOARD, REGISTRAR_NOME, PREPARAR, JOGANDO, GAMEOVER, ENCERRAMENTO};
 struct ComandoDisplay {
     char textoLinha1[17]; 
     char textoLinha2[17]; 
     float pontuacao;
     char nomeJogador[11];
     int posicaoRanking; // Para o Leaderboard (0 a 4)
+    bool reinicializarLCD; // true = reinicia o controlador do LCD e redesenha a última tela
 };
 struct Jogador {
     char nome[11];
@@ -63,7 +64,8 @@ enum AcaoAudio {
     AUDIO_PAUSE,
     AUDIO_START,
     AUDIO_STOP,
-    AUDIO_SLEEP
+    AUDIO_SLEEP,
+    AUDIO_WAKE
 };
 
 struct ComandoAudio {

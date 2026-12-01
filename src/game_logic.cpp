@@ -7,12 +7,12 @@
 #include "driver/gpio.h"
 #include "esp_sleep.h"
 
-constexpr int PINS_PADS[5] = {38, 39, 40, 41, 45};
+constexpr int PINS_PADS[5] = {40, 39, 38, 41, 45};
 constexpr int PINS_LEDS[5] = {20, 15, 46, 16, 3};
 
 static volatile unsigned long ultimoTempoInterrupcao[5] = {0, 0, 0, 0, 0};
-static const unsigned long TEMPO_DEBOUNCE_MS = 150;
-static const unsigned long TEMPO_INATIVIDADE_MS = 5000; // 5 segundos para modo ECONOMIA
+static const unsigned long TEMPO_DEBOUNCE_MS = 300;
+static const int TEMPO_INATIVIDADE_MS = 5000;
 
 void IRAM_ATTR ISR_Pad(void* arg) {
     int indicePad = (int)(intptr_t)arg;
@@ -32,60 +32,46 @@ void IRAM_ATTR ISR_Pad(void* arg) {
     }
 }
 
-void initGameHardware(void *pvParameters) {
-    for (int i = 0; i < 4; i++) {
+void configurarHardwarePadsNormal() {
+    for (int i = 0; i < 5; i++) {
+        gpio_num_t pino = (gpio_num_t)PINS_PADS[i];
+        gpio_wakeup_disable(pino); // Garante que o wakeup esteja desligado
+        gpio_reset_pin(pino);
+        
         pinMode(PINS_PADS[i], INPUT_PULLUP);
         pinMode(PINS_LEDS[i], OUTPUT);
         digitalWrite(PINS_LEDS[i], LOW);
+        
+        ultimoTempoInterrupcao[i] = 0;
         attachInterruptArg(digitalPinToInterrupt(PINS_PADS[i]), ISR_Pad, (void*)(intptr_t)i, FALLING);
+    }
+}
+
+void initGameHardware(void *pvParameters) {
+    configurarHardwarePadsNormal();
+
+    // DEBUG: teste de LEDs no boot - acende um por vez, na ordem do índice 0 a 4.
+    // Se algum não acender, o problema é naquele pino/LED (veja o GPIO no Serial).
+    for (int i = 0; i < 5; i++) {
+        Serial.printf("[TESTE LED] indice=%d GPIO %d\n", i, PINS_LEDS[i]);
+        digitalWrite(PINS_LEDS[i], HIGH);
+        vTaskDelay(pdMS_TO_TICKS(400));
+        digitalWrite(PINS_LEDS[i], LOW);
     }
 
     xEventGroupSetBits(xInitEventGroup, BIT_INIT_GAME);
     vTaskDelete(NULL);
 }
 
-void executarModoEconomia() {
-    // 1. Apagar todos os LEDs dos pads
-    for (int i = 0; i < 5; i++) {
-        pinMode(PINS_LEDS[i], OUTPUT);
-        digitalWrite(PINS_LEDS[i], LOW);
-    }
-
-    // 2. Colocar DFPlayer Mini em modo sleep
-    enviarComandoAudio(AUDIO_SLEEP, 0);
-    vTaskDelay(pdMS_TO_TICKS(150));
-
-    // 3. Desligar Display LCD (limpa, apaga backlight e desliga controlador)
-    desligarDisplay();
-
-    // 4. Desativar interrupções normais dos pads e configurar como wakeup do sleep
-    for (int i = 0; i < 4; i++) {
-        detachInterrupt(digitalPinToInterrupt(PINS_PADS[i]));
-        pinMode(PINS_PADS[i], INPUT_PULLUP);
-        gpio_wakeup_enable((gpio_num_t)PINS_PADS[i], GPIO_INTR_LOW_LEVEL);
-    }
-
-    // 5. Configurar matriz do teclado para despertar o ESP32
-    prepararTecladoWakeup();
-
-    // 6. Habilitar despertar por GPIO e entrar em Light Sleep
-    esp_sleep_enable_gpio_wakeup();
-    esp_light_sleep_start();
-
-    // Ao acordar (qualquer pad ou tecla pressionada), reinicia o ESP32 para voltar ao INIT
-    esp_restart();
-}
-
 void TaskJogoLogic(void *pvParameters) {
     EstadoJogo estadoAtual = INIT;
     unsigned long instanteAtivacaoPad = 0;
     const unsigned long TEMPO_LIMITE_MS = 1100;
-    const unsigned long DURACAO_FEEDBACK_MS = 200;
+    const unsigned long DURACAO_FEEDBACK_MS = 500;
 
     Jogador leaderboard[5];
     char ultimoNomeJogador[11] = "---";
     float ultimaPontuacao = 0.0;
-    char nomeJogadorAtual[11] = "JOGADOR";
 
     EventoToque evento;
     char bufferL1[17];
@@ -94,12 +80,22 @@ void TaskJogoLogic(void *pvParameters) {
 
     unsigned long ultimaAtividadeMs = millis();
 
+    // Resultado da última partida (preenchido em JOGANDO, usado em ENCERRAMENTO)
+    float pontuacaoTotal = 0.0;
+    int vidas = 0;
+
     for (;;) {
         switch (estadoAtual) {
             case INIT: {
-                EventBits_t bits = xEventGroupWaitBits(xInitEventGroup, ALL_INIT_BITS, pdFALSE, pdTRUE, pdMS_TO_TICKS(5000));
+                // Timeout folgado: só a animação do display leva ~4 s e o DFPlayer (com reset)
+                // pode levar ~4-5 s. Com 5 s o jogo acusava falha antes de tudo terminar.
+                EventBits_t bits = xEventGroupWaitBits(xInitEventGroup, ALL_INIT_BITS, pdFALSE, pdTRUE, pdMS_TO_TICKS(12000));
                 const EventBits_t bitsEsperados = ALL_INIT_BITS;
-                
+                Serial.printf("[INIT] t=%lu ms  bits=0x%02X  (DISPLAY=%d TECLADO=%d HW=%d AUDIO=%d)\n",
+                              millis(), (unsigned)bits,
+                              !!(bits & BIT_INIT_DISPLAY), !!(bits & BIT_INIT_KEYPAD),
+                              !!(bits & BIT_INIT_GAME), !!(bits & BIT_INIT_AUDIO));
+
                 if ((bits & bitsEsperados) == bitsEsperados) {
                     vTaskDelay(pdMS_TO_TICKS(3000));
                     carregarLeaderboard(leaderboard, ultimoNomeJogador, &ultimaPontuacao);
@@ -108,13 +104,14 @@ void TaskJogoLogic(void *pvParameters) {
                     ultimaAtividadeMs = millis();
                     estadoAtual = MENU;
                 } else {
-                    atualizarDisplay("Falha na inicializacao!", "");
-                    vTaskDelay(pdMS_TO_TICKS(1000));
-                    if (!(bits & BIT_INIT_DISPLAY)) { atualizarDisplay("- Display LCD", ""); }
-                    if (!(bits & BIT_INIT_KEYPAD))  { atualizarDisplay("- Teclado", ""); }
-                    if (!(bits & BIT_INIT_GAME))    { atualizarDisplay("- HARDWARE JOGO", ""); }
-                    if (!(bits & BIT_INIT_AUDIO))   { atualizarDisplay("- DFPlayer Mini", ""); }
-                    vTaskDelay(pdMS_TO_TICKS(1000));
+                    // Monta a lista de módulos que faltaram numa única tela (máx. 16 colunas)
+                    char faltando[17] = "";
+                    if (!(bits & BIT_INIT_DISPLAY)) strncat(faltando, "LCD ", sizeof(faltando) - strlen(faltando) - 1);
+                    if (!(bits & BIT_INIT_KEYPAD))  strncat(faltando, "TEC ", sizeof(faltando) - strlen(faltando) - 1);
+                    if (!(bits & BIT_INIT_GAME))    strncat(faltando, "HW ",  sizeof(faltando) - strlen(faltando) - 1);
+                    if (!(bits & BIT_INIT_AUDIO))   strncat(faltando, "AUDIO", sizeof(faltando) - strlen(faltando) - 1);
+                    atualizarDisplay("FALHA NA INICIO:", faltando);
+                    vTaskDelay(pdMS_TO_TICKS(2000));
                 }
                 vTaskDelay(pdMS_TO_TICKS(500));
                 break;
@@ -143,11 +140,6 @@ void TaskJogoLogic(void *pvParameters) {
                             estadoAtual = LEADERBOARD;
                         }
                     }
-
-                    if (estadoAtual == MENU && (millis() - ultimaAtividadeMs) >= TEMPO_INATIVIDADE_MS) {
-                        estadoAtual = ECONOMIA;
-                    }
-
                     vTaskDelay(pdMS_TO_TICKS(50));
                 }
                 break;
@@ -162,7 +154,13 @@ void TaskJogoLogic(void *pvParameters) {
                     xQueueReset(filaToques);
                 }
 
+                int posicaoDesenhada = -1; // força o primeiro desenho
+
                 while (!sairLeaderboard) {
+                    // Só redesenha quando a posição muda. Redesenhar a cada 50 ms (clear + print)
+                    // deixava a 2ª linha apagada na maior parte do tempo -> parecia "fraca".
+                    if (posicaoExibicao != posicaoDesenhada) {
+                    posicaoDesenhada = posicaoExibicao;
                     if (posicaoExibicao < 5) {
                         snprintf(bufferL1, sizeof(bufferL1), "%d-%s", posicaoExibicao + 1, leaderboard[posicaoExibicao].nome);
                         snprintf(bufferL2, sizeof(bufferL2), "Pts: %.0f", leaderboard[posicaoExibicao].pontuacao);
@@ -172,6 +170,7 @@ void TaskJogoLogic(void *pvParameters) {
                     }
 
                     atualizarDisplay(bufferL1, bufferL2);
+                    }
 
                     // Aguarda até 50ms por toque nos pads ou teclas
                     unsigned long inicioEspera = millis();
@@ -192,13 +191,6 @@ void TaskJogoLogic(void *pvParameters) {
                                 break;
                             }
                         }
-
-                        if (!sairLeaderboard && (millis() - ultimaAtividadeMs) >= TEMPO_INATIVIDADE_MS) {
-                            sairLeaderboard = true;
-                            estadoAtual = ECONOMIA;
-                            break;
-                        }
-
                         vTaskDelay(pdMS_TO_TICKS(20));
                     }
                 }
@@ -206,14 +198,10 @@ void TaskJogoLogic(void *pvParameters) {
             }
 
             case REGISTRAR_NOME: {
-                atualizarDisplay("DIGITE SEU NOME:", "");
                 bool nomeConfirmado = lerNomeTecladoMatricialComTimeout(TEMPO_INATIVIDADE_MS);
                 
                 if (nomeConfirmado) {
-                    carregarNomeNVS(nomeJogadorAtual, sizeof(nomeJogadorAtual));
                     estadoAtual = JOGANDO;
-                } else {
-                    estadoAtual = ECONOMIA;
                 }
                 break;
             }
@@ -227,10 +215,10 @@ void TaskJogoLogic(void *pvParameters) {
                     xQueueReset(filaToques);
                 }
 
-                float pontuacaoTotal = 0.0;
+                pontuacaoTotal = 0.0;
                 float somaTemposResposta = 0.0;
                 int totalAcertos = 0;
-                int vidas = 100;
+                vidas = 3;
                 uint32_t inicioJogo = millis();
 
                 uint32_t fimFeedbackMs = 0;
@@ -249,7 +237,7 @@ void TaskJogoLogic(void *pvParameters) {
                         vTaskDelay(pdMS_TO_TICKS(10));
                     }
 
-                    int indicePadAtual = random(0, 4);
+                    int indicePadAtual = random(0, 5);
                     digitalWrite(PINS_LEDS[indicePadAtual], HIGH);
         
                     snprintf(bufferL1, sizeof(bufferL1), "N:%d/%d Vidas:%d", (int)(rodada + 1), (int)BEAT_COUNT, vidas);
@@ -272,6 +260,11 @@ void TaskJogoLogic(void *pvParameters) {
                     }
 
                     if (filaToques != NULL && xQueueReceive(filaToques, &evento, pdMS_TO_TICKS(tempoJanelaMs)) == pdTRUE) {
+                        // DEBUG: compara LED aceso com o pad recebido (dt negativo = toque anterior ao LED)
+                        Serial.printf("[DEBUG] LED=%d (GPIO %d)  pad=%d (GPIO %d)  dt=%ld ms\n",
+                                      indicePadAtual, PINS_LEDS[indicePadAtual],
+                                      evento.indicePad, PINS_PADS[evento.indicePad],
+                                      (long)(evento.instanteToque - instanteAtivacaoPad));
                         if (evento.indicePad == indicePadAtual) {
                             float tempoReacao = (float)(evento.instanteToque - instanteAtivacaoPad);
                             float pontoDaVez = 1000.0 - (0.5 * tempoReacao);
@@ -289,6 +282,10 @@ void TaskJogoLogic(void *pvParameters) {
                             atualizarDisplay("ERROU! :(", textoFeedbackAtual);
                         }
                     } else {
+                        // DEBUG: ninguém apertou a tempo - mostra qual LED deveria estar aceso
+                        Serial.printf("[DEBUG] SEM TEMPO  LED=%d (GPIO %d)  nivel lido=%d\n",
+                                      indicePadAtual, PINS_LEDS[indicePadAtual],
+                                      digitalRead(PINS_LEDS[indicePadAtual]));
                         vidas--;
                         snprintf(textoFeedbackAtual, sizeof(textoFeedbackAtual), "SEM TEMPO! V:%d", vidas);
                         atualizarDisplay("ERROU! :(", textoFeedbackAtual);
@@ -303,11 +300,21 @@ void TaskJogoLogic(void *pvParameters) {
                         xQueueReset(filaToques);
                     }
 
+                    // Vidas zeradas em qualquer momento da música -> encerra a partida
                     if (vidas <= 0) {
-                        enviarComandoAudio(AUDIO_STOP, 0);
-                        vTaskDelay(pdMS_TO_TICKS(1000));
                         break;
                     }
+                }
+
+                // Fim da partida (música acabou ou vidas zeraram)
+                estadoAtual = ENCERRAMENTO;
+                break;
+            }
+
+            case ENCERRAMENTO: {
+                enviarComandoAudio(AUDIO_PAUSE, 0);
+                for (int i = 0; i < 5; i++) {
+                    digitalWrite(PINS_LEDS[i], LOW); // Garante todos os LEDs apagados
                 }
 
                 atualizarRanking(leaderboard, nomeJogadorAtual, pontuacaoTotal, ultimoNomeJogador, &ultimaPontuacao);
@@ -320,7 +327,7 @@ void TaskJogoLogic(void *pvParameters) {
                 }
                 vTaskDelay(pdMS_TO_TICKS(3500));
 
-                atualizarDisplay("Tentar de novo?", "1 - JGR | 2 - MENU");
+                atualizarDisplay("Tentar de novo?", "1-JOGAR  2-MENU");
                 
                 if (filaToques != NULL) {
                     xQueueReset(filaToques);
@@ -341,23 +348,21 @@ void TaskJogoLogic(void *pvParameters) {
                         }
                     }
 
-                    // Também considera teclas do teclado matricial para manter ativo
-                    if (!decisaoTomada && lerTeclaNaoBloqueante() != '\0') {
-                        ultimaAtividadeMs = millis();
-                    }
-
-                    if (!decisaoTomada && (millis() - ultimaAtividadeMs) >= TEMPO_INATIVIDADE_MS) {
-                        estadoAtual = ECONOMIA;
-                        decisaoTomada = true;
+                    // Teclado matricial: 1 = jogar de novo, 2 = voltar ao menu
+                    if (!decisaoTomada) {
+                        char tecla = lerTeclaNaoBloqueante();
+                        if (tecla != '\0') {
+                            ultimaAtividadeMs = millis();
+                            if (tecla == '1') {
+                                estadoAtual = JOGANDO;
+                                decisaoTomada = true;
+                            } else if (tecla == '2') {
+                                estadoAtual = MENU;
+                                decisaoTomada = true;
+                            }
+                        }
                     }
                 }
-                break;
-            }
-
-            case ECONOMIA: {
-                atualizarDisplay("MODO ECONOMIA", "Desligando...");
-                vTaskDelay(pdMS_TO_TICKS(800));
-                executarModoEconomia();
                 break;
             }
         }

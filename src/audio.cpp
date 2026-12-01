@@ -10,11 +10,13 @@ void initAudio(void *pvParameters) {
 
     vTaskDelay(pdMS_TO_TICKS(500));
     
-    if (!myDFPlayer.begin(SerialDFPlayer, true, false)) {
+    // doReset = true: após acordar do modo economia o DFPlayer ainda está em sleep,
+    // e só o comando de reset o tira desse estado.
+    if (!myDFPlayer.begin(SerialDFPlayer, true, true)) {
         Serial.println("ERRO NO AUDIO!");
     }
     myDFPlayer.setTimeOut(500);
-    myDFPlayer.volume(5);
+    myDFPlayer.volume(20);
 
     myDFPlayer.playMp3Folder(1); 
     xEventGroupSetBits(xInitEventGroup, BIT_INIT_AUDIO);
@@ -44,6 +46,12 @@ void taskAudio(void *pvParameters) {
                     vTaskDelay(pdMS_TO_TICKS(50));
                     myDFPlayer.sleep();
                     break;
+                case AUDIO_WAKE:
+                    myDFPlayer.reset(); // Acorda o DFPlayer Mini do modo sleep de forma confiável
+                    vTaskDelay(pdMS_TO_TICKS(500));
+                    myDFPlayer.volume(5);
+                    myDFPlayer.playMp3Folder(1); // Toca o som de inicialização igual ao boot
+                    break;
             }
         }
     }
@@ -54,4 +62,8 @@ void enviarComandoAudio(AcaoAudio acao, int faixa) {
         ComandoAudio cmd = {acao, faixa};
         xQueueSend(filaAudio, &cmd, pdMS_TO_TICKS(50));
     }
+}
+
+void acordarAudio() {
+    enviarComandoAudio(AUDIO_WAKE, 0);
 }

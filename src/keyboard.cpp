@@ -51,8 +51,31 @@ const char* getCaracteresDaTecla(char tecla) {
 }
 
 // Leitura não-bloqueante para permitir contagem de timeout de inatividade
+static const unsigned int TEMPO_SEGURAR_RESET_MS = 2000;
+
+// Segurar '*' por 2 s reinicia o display LCD (vale em qualquer tela que leia o teclado)
+static void verificarResetDisplay() {
+    static bool resetDisparado = false;
+    bool segurandoAsterisco = false;
+
+    for (int i = 0; i < LIST_MAX; i++) {
+        if (keypad.key[i].kchar == '*' && keypad.key[i].kstate == HOLD) {
+            segurandoAsterisco = true;
+        }
+    }
+
+    if (segurandoAsterisco && !resetDisparado) {
+        resetDisparado = true; // dispara só uma vez por "segurada"
+        Serial.println("[LCD] Reset do display pedido pelo teclado");
+        reiniciarDisplay();
+    } else if (!segurandoAsterisco) {
+        resetDisparado = false;
+    }
+}
+
 char lerTeclaNaoBloqueante() {
     char tecla = keypad.getKey();
+    verificarResetDisplay();
     if (tecla != NO_KEY && tecla != '\0') {
         if (tecla != '*' && tecla != '#') {
             enviarComandoAudio(AUDIO_PLAY, 5);
@@ -63,7 +86,12 @@ char lerTeclaNaoBloqueante() {
 }
 
 void initKeypad(void *pvParameters) {
+    // Garante que nenhum hold de um modo economia anterior ficou ativo nas linhas
+    for (byte r = 0; r < LINHAS; r++) {
+        gpio_hold_dis((gpio_num_t)pinosLinhas[r]);
+    }
     keypad.setDebounceTime(20);
+    keypad.setHoldTime(TEMPO_SEGURAR_RESET_MS);
 
     // Carrega o nome armazenado no NVS
     carregarNomeNVS(nomeJogadorAtual, sizeof(nomeJogadorAtual));
@@ -73,23 +101,57 @@ void initKeypad(void *pvParameters) {
 }
 
 void prepararTecladoWakeup() {
-    // Coloca todas as linhas em nível lógico LOW
+    // 1. Coloca todas as linhas em LOW e TRAVA o estado durante o Light Sleep
     for (byte r = 0; r < LINHAS; r++) {
         gpio_num_t pinoLinha = (gpio_num_t)pinosLinhas[r];
+        gpio_hold_dis(pinoLinha);
         gpio_reset_pin(pinoLinha);
         gpio_set_direction(pinoLinha, GPIO_MODE_OUTPUT);
         gpio_set_level(pinoLinha, 0);
+        gpio_hold_en(pinoLinha); // ESSENCIAL no ESP32-S3 para manter LOW no sleep!
     }
 
-    // Configura todas as colunas com pull-up ativo e wakeup por nível LOW
+    // 2. Configura todas as colunas com pull-up ativo e wakeup por nível LOW
     for (byte c = 0; c < COLUNAS; c++) {
         gpio_num_t pinoColuna = (gpio_num_t)pinosColunas[c];
+        gpio_hold_dis(pinoColuna);
         gpio_reset_pin(pinoColuna);
         gpio_set_direction(pinoColuna, GPIO_MODE_INPUT);
         gpio_pulldown_dis(pinoColuna);
         gpio_pullup_en(pinoColuna);
         gpio_wakeup_enable(pinoColuna, GPIO_INTR_LOW_LEVEL);
     }
+}
+
+// Só é válido depois de prepararTecladoWakeup() (linhas em LOW, colunas com pull-up):
+// qualquer tecla apertada puxa sua coluna para LOW.
+bool tecladoAlgumaTeclaPressionada() {
+    for (byte c = 0; c < COLUNAS; c++) {
+        if (gpio_get_level((gpio_num_t)pinosColunas[c]) == 0) return true;
+    }
+    return false;
+}
+
+void restaurarTecladoNormal() {
+    // 1. Desativa wakeup e solta o hold das linhas
+    for (byte c = 0; c < COLUNAS; c++) {
+        gpio_num_t pinoColuna = (gpio_num_t)pinosColunas[c];
+        gpio_wakeup_disable(pinoColuna);
+        gpio_reset_pin(pinoColuna);
+        pinMode(pinosColunas[c], INPUT_PULLUP);
+    }
+
+    for (byte r = 0; r < LINHAS; r++) {
+        gpio_num_t pinoLinha = (gpio_num_t)pinosLinhas[r];
+        gpio_hold_dis(pinoLinha); // Libera a trava do pino
+        gpio_reset_pin(pinoLinha);
+        pinMode(pinosLinhas[r], INPUT_PULLUP);
+    }
+
+    // 2. Reinicializa a instância do Keypad para reconhecer os pinos novamente
+    keypad = Keypad(makeKeymap(teclas), pinosLinhas, pinosColunas, LINHAS, COLUNAS);
+    keypad.setDebounceTime(20);
+    keypad.setHoldTime(TEMPO_SEGURAR_RESET_MS);
 }
 
 bool lerNomeTecladoMatricialComTimeout(unsigned long timeoutInatividadeMs) {

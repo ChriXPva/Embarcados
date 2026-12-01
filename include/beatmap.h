@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-const size_t BEAT_COUNT = 91;
+const size_t BEAT_COUNT = 59;
 const uint32_t BEAT_MAP_MS[] = {
     128, 1685, 3200, 4800, 6314, 7872, 9450, 11093, 12736, 14410,
     16074, 17717, 19381, 21034, 22688, 24341, 25898, 28277, 29930, 31594,
